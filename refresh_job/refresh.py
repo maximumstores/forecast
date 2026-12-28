@@ -27,6 +27,7 @@ import csv
 import io
 import logging
 import os
+import re
 import sys
 import tempfile
 import time
@@ -159,6 +160,14 @@ KEY_COLUMNS = {
     "mt.sales_plus_oos_native": ("string_field_0", "ASIN"),
 }
 KEY_MIN_SHARE = 0.5     # в рабочих таблицах сейчас ~95% строк с ASIN
+
+# Листы, где по месяцам лежат продажи: месяц, в котором они уже были, не может обнулиться.
+# Случай 26-28.12.2026: в листе обнулились октябрь и ноябрь, число строк и ASIN были на
+# месте, и нули затёрли продажи. Подпись месяца — в строке, где в ключевой колонке «ASIN».
+MONTH_CHECKS = {"mt.sales_us_fact_native"}
+MONTH_LABEL = re.compile(r"[а-яё]{3,4}\.?\d{2}")
+MONTH_MIN_UNITS = 1000  # месяцы мельче не проверяем
+MONTH_MIN_SHARE = 0.10  # осталось меньше 10% прежних продаж месяца — считаем, что они пропали
 
 # Новая выгрузка не может быть короче прежней таблицы больше чем на эту долю:
 # так отсекается лист, который отдали обрезанным, но с числом строк выше порога.
@@ -376,6 +385,61 @@ def check_key_column(client: bigquery.Client, table: str, stage: str) -> None:
                            + " — рабочая таблица не тронута")
 
 
+def month_sums(client: bigquery.Client, table_ref: str, key_col: str) -> dict[str, float]:
+    """Подпись месяца -> сумма продаж по строкам с настоящим ASIN. Строки с подписями
+    нет — пустой словарь (сравнивать не с чем)."""
+    ref = f"`{PROJECT}.{table_ref}`"
+    header = list(client.query(
+        f"SELECT * FROM {ref} WHERE TRIM({key_col}) = 'ASIN' LIMIT 1",
+        location=LOCATION).result())
+    if not header:
+        return {}
+    names = [f.name for f in client.get_table(f"{PROJECT}.{table_ref}").schema]
+    cols: dict[str, str] = {}
+    for name, value in zip(names, tuple(header[0])):
+        label = str(value or "").strip().lower()
+        if MONTH_LABEL.fullmatch(label):
+            cols.setdefault(label, name)
+    if not cols:
+        return {}
+    expr = ", ".join(
+        f"SUM(SAFE_CAST(REPLACE(REGEXP_REPLACE(CAST({c} AS STRING), r'[\\s\\x{{00a0}}]', ''), "
+        f"',', '.') AS FLOAT64)) AS m{i}"
+        for i, c in enumerate(cols.values()))
+    row = tuple(list(client.query(
+        f"SELECT {expr} FROM {ref} "
+        f"WHERE REGEXP_CONTAINS(TRIM({key_col}), r'^[A-Z0-9]{{10}}$')",
+        location=LOCATION).result())[0])
+    return {label: float(v or 0) for label, v in zip(cols, row)}
+
+
+def check_months(client: bigquery.Client, table: str, stage: str) -> None:
+    """Месяц, в котором уже были продажи, не обнулился. Иначе рабочая таблица не
+    перезаписывается. Настоящую правку пропускает ALLOW_MONTH_DROP=1 на один запуск."""
+    if table not in MONTH_CHECKS:
+        return
+    key_col = KEY_COLUMNS[table][0]
+    if previous_rows(client, table) is None:    # первой загрузке сравнивать не с чем
+        return
+    old, new = month_sums(client, table, key_col), month_sums(client, stage, key_col)
+    if not old or not new:
+        log.warning("%s: нет строки с подписями месяцев (%s) — продажи по месяцам не сверены",
+                    table, "в рабочей таблице" if not old else "в новой выгрузке")
+        return
+    gone = [m for m in old if m not in new and old[m] >= MONTH_MIN_UNITS]
+    if gone:
+        log.warning("%s: в новой выгрузке нет месяцев: %s", table, ", ".join(gone))
+    lost = [f"{m}: было {old[m]:.0f}, стало {new[m]:.0f}" for m in old
+            if m in new and old[m] >= MONTH_MIN_UNITS and new[m] < old[m] * MONTH_MIN_SHARE]
+    if not lost:
+        return
+    msg = f"продажи по месяцам пропали ({'; '.join(lost)})"
+    if os.environ.get("ALLOW_MONTH_DROP") == "1":
+        log.warning("%s: %s — пропущено, ALLOW_MONTH_DROP=1", table, msg)
+        return
+    raise RuntimeError(msg + " — рабочая таблица не тронута, проверь лист")
+
+
 def validate_staged(client: bigquery.Client, table: str, stage: str, rows: int) -> None:
     """Проверки загруженного в стадию: число строк, сжатие против прежней таблицы,
     заголовки. Любая ошибка — рабочая таблица остаётся как была."""
@@ -389,6 +453,7 @@ def validate_staged(client: bigquery.Client, table: str, stage: str, rows: int) 
                            f"сжатие больше {SHRINK_LIMIT:.0%}, похоже на обрезанный лист")
     check_header(client, table, stage)
     check_key_column(client, table, stage)
+    check_months(client, table, stage)
 
 
 def promote(client: bigquery.Client, stage: str, table: str) -> None:
