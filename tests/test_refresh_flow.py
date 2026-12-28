@@ -7,7 +7,7 @@ GOOD_CSV = "ASIN,x\nB000000001,1\nB000000002,2\n"
 
 
 def load(fail=(), csv_by_table=None, rows_by_table=None, prev_rows=None, header_ok=True,
-         asin_ok=None, silver_zero=None):
+         asin_ok=None, silver_zero=None, months=None):
     spec = importlib.util.spec_from_file_location(
         "refresh", os.path.join(os.path.dirname(__file__), "..", "refresh_job", "refresh.py"))
     m = importlib.util.module_from_spec(spec)
@@ -50,6 +50,9 @@ def load(fail=(), csv_by_table=None, rows_by_table=None, prev_rows=None, header_
         return 10**7
     m.count = cnt
     m.save_history = lambda client, skip=None: None
+    # суммы по месяцам: стадия и рабочая таблица (по умолчанию одинаковые)
+    m.month_sums = lambda client, ref, key: (
+        (months or {}).get("stage" if m.STAGE_PREFIX in ref else "live", {"окт.26": 107366.0}))
     m.notify = lambda text: ev["sent"].append(text)
 
     class Job:
@@ -205,3 +208,80 @@ def test_telegram_optional(monkeypatch):
         "refresh2", os.path.join(os.path.dirname(__file__), "..", "refresh_job", "refresh.py"))
     r = importlib.util.module_from_spec(spec); spec.loader.exec_module(r)
     r.notify("тест")      # без секретов только предупреждение в лог, без исключения
+
+
+SALES = "mt.sales_us_fact_native"
+LIVE = {"сент.26": 72761.0, "окт.26": 107366.0, "нояб.26": 233126.0, "янв.27": 0.0}
+
+
+def test_zero_months_do_not_overwrite_sales():
+    """Случай 26-28.12.2026: в листе обнулились октябрь и ноябрь, число строк и ASIN на месте."""
+    m, ev = load(months={"live": LIVE, "stage": {**LIVE, "окт.26": 0.0, "нояб.26": 0.0}})
+    assert m.main() == 1
+    assert SALES not in ev["copied"]
+    assert not ev["gold"]                        # пересборки на нулях нет
+    assert len(ev["copied"]) == len(m.SOURCES) - 1   # остальные листы загрузились
+    assert "окт.26" in ev["sent"][0] and "нояб.26" in ev["sent"][0]
+    assert "сент.26" not in ev["sent"][0]
+
+
+def test_month_lost_almost_all_sales():
+    m, ev = load(months={"live": LIVE, "stage": {**LIVE, "окт.26": 5000.0}})
+    assert m.main() == 1 and SALES not in ev["copied"]
+
+
+def test_normal_corrections_and_new_month_pass():
+    m, ev = load(months={"live": LIVE, "stage": {**LIVE, "окт.26": 99000.0, "янв.27": 40000.0}})
+    assert m.main() == 0 and SALES in ev["copied"] and ev["gold"]
+
+
+def test_small_month_going_to_zero_passes():
+    m, ev = load(months={"live": {"янв.27": 300.0}, "stage": {"янв.27": 0.0}})
+    assert m.main() == 0 and SALES in ev["copied"]
+
+
+def test_recovery_after_zeros_passes():
+    """В рабочей таблице уже нули, лист починили — загрузка проходит."""
+    m, ev = load(months={"live": {**LIVE, "окт.26": 0.0}, "stage": LIVE})
+    assert m.main() == 0 and SALES in ev["copied"]
+
+
+def test_month_drop_allowed_by_hand(monkeypatch):
+    monkeypatch.setenv("ALLOW_MONTH_DROP", "1")
+    m, ev = load(months={"live": LIVE, "stage": {**LIVE, "окт.26": 0.0}})
+    assert m.main() == 0 and SALES in ev["copied"]
+
+
+def test_month_sums_reads_labels_and_ignores_stray_ones():
+    m, _ = load()
+    spec = importlib.util.spec_from_file_location("refresh_raw", m.__file__)
+    raw = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(raw)
+
+    class F:
+        def __init__(self, name):
+            self.name = name
+
+    class Q:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def result(self):
+            return self.rows
+
+    class C:
+        def __init__(self, header, sums):
+            self.answers = [header, sums]
+            self.sql = []
+
+        def get_table(self, name):
+            return type("T", (), {"schema": [F(f"string_field_{i}") for i in range(5)]})()
+
+        def query(self, sql, **k):
+            self.sql.append(sql)
+            return Q(self.answers.pop(0))
+
+    c = C([("ASIN", "Reorder US", "мая26", "окт.26", "дек.1899")], [(10.0, None)])
+    assert raw.month_sums(c, SALES, "string_field_0") == {"мая26": 10.0, "окт.26": 0.0}
+    assert "string_field_2" in c.sql[1] and "string_field_4" not in c.sql[1]
+    assert raw.month_sums(C([], []), SALES, "string_field_0") == {}
