@@ -285,3 +285,16 @@ def test_month_sums_reads_labels_and_ignores_stray_ones():
     assert raw.month_sums(c, SALES, "string_field_0") == {"мая26": 10.0, "окт.26": 0.0}
     assert "string_field_2" in c.sql[1] and "string_field_4" not in c.sql[1]
     assert raw.month_sums(C([], []), SALES, "string_field_0") == {}
+
+
+def test_comma_inside_cell_keeps_columns(tmp_path):
+    """31.12.2026: в «OOS amazon» появился размер «One size, 6-12» — ночная загрузка упала пять раз подряд."""
+    import csv
+    m, _ = load()
+    quote = {s[0]: s[4] for s in m.SOURCES}["mt.sales_oos_amz_native"]
+    p = tmp_path / "oos.csv"
+    p.write_text('ASIN,размер,янв\nB000000001,"One size, 6-12",3\nB000000002,M,1\n', encoding="utf-8")
+    kw = {"quoting": csv.QUOTE_NONE} if quote == "" else {}
+    with open(p, encoding="utf-8", newline="") as fh:
+        assert {len(r) for r in csv.reader(fh, strict=True, **kw)} == {3}
+    assert m.check_csv_complete(str(p), quote) == 3

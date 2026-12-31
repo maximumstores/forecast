@@ -59,7 +59,7 @@ SHEET_HOPTED = "16AjBg-FziOJj7qE34y9KACWMPLjiHUv3B0BDebgaI4Q"   # сюда пи�
 SOURCES = [
     # table,                          doc,                sheet,                          mode,     quote, nl,    width
     ("mt.sales_us_fact_native",       SHEET_SALES,        "2127822292",                   "auto",   '"',   True, None),
-    ("mt.sales_oos_amz_native",       SHEET_SALES,        "404969167",                    "auto",   "",    False, None),
+    ("mt.sales_oos_amz_native",       SHEET_SALES,        "404969167",                    "auto",   '"',   True,  None),
     ("mt.sales_plus_oos_native",      SHEET_SALES,        "1547531617",                   "auto",   "",    False, None),
     # сток на руках и себестоимость — диапазон A:AM (39 колонок)
     ("mt.amazon_starting_balance_native", SHEET_ORDERS_STOCK,
